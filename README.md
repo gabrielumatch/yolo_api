@@ -1,323 +1,175 @@
 # YOLO Object Detection API
 
-A Flask-based API for object detection using YOLOv8. This API provides both a web interface and REST endpoints for object detection.
+A small Flask service that runs a pretrained YOLOv8 model on uploaded images and returns the detected objects as JSON, with a browser page for trying it out.
+
+## Why
+
+Pretrained detectors are easy to run in a notebook and less easy to call from other software. This project wraps Ultralytics YOLOv8 behind two HTTP endpoints and a one-page web UI, packaged with a Dockerfile and a pytest suite, so detection can be used as a plain web service.
+
+## What it does
+
+- Accepts an image upload (`png`, `jpg`, `jpeg` or `gif` extension, up to 16 MB) as `multipart/form-data`. I've used it with PNG and JPEG; GIFs pass the extension check but are untested.
+- Runs YOLOv8n (nano, the 80 COCO classes) with a confidence threshold of 0.25.
+- Returns each detection's class name, confidence and bounding box (`[x1, y1, x2, y2]` in pixels of the original image).
+- Draws labelled green boxes on the image with OpenCV and saves the annotated copy.
+- Serves a Bootstrap page at `/` that uploads an image, shows the annotated result and lists each detection with its confidence.
+- Uses the GPU when PyTorch sees CUDA, otherwise the CPU.
 
 ## Examples
 
-Here are some examples of object detection using our API:
+Results from the web interface:
 
-### Example 1: Person Detection
+**A single person**
 
-![Person Detection](https://github.com/gabrielumatch/yolo_api/blob/main/assets/1.png)
+![Person detected in a street photo](assets/1.png)
 
-### Example 2: Multiple Objects Detection
+**Several objects (person and skateboard)**
 
-![Person Detection](https://github.com/gabrielumatch/yolo_api/blob/main/assets/2.png)
+![Person and skateboard detected](assets/2.png)
 
-## Requirements
+## How it works
 
-- Python 3.10
-- CUDA-capable GPU (recommended)
-- 8GB RAM minimum (16GB recommended)
-- 2GB free disk space
-- Docker and Docker Compose (for containerized deployment)
+```mermaid
+flowchart LR
+    C[Browser or HTTP client] -- multipart 'file' --> F[Flask route]
+    F -- extension check, secure_filename --> S[(app/static/uploads)]
+    F --> D[YOLODetector.detect]
+    D -- YOLOv8n inference --> D
+    D -- OpenCV boxes + labels --> S
+    D -- class, confidence, bbox --> F
+    F -- JSON --> C
+```
 
-## Installation
+1. The route checks that a `file` field exists, is not empty and has an allowed extension. Flask rejects bodies over 16 MB with `413`.
+2. The file is saved as `app/static/uploads/<unix time>_<filename>` (sanitised with `secure_filename`).
+3. `YOLODetector` (`app/utils/yolo_detector.py`) loads the model once at startup, runs inference on the saved file, draws the boxes over it in place and returns a list of detections.
+4. `/detect` returns the detections plus a URL to the annotated image (used by the web page); `/api/detect` returns the detections only.
 
-### Local Installation
+Layout:
 
-1. Clone the repository:
+```
+app.py                      entry point: Flask app, routes, detector instance
+app/__init__.py             create_app() factory with env-based config (used by the tests)
+app/config.py               Development / Production / Testing config classes
+app/utils/yolo_detector.py  YOLOv8 wrapper: inference + OpenCV annotation
+app/templates/index.html    upload page (Bootstrap 5, vanilla JS)
+tests/                      pytest suite (API and detector)
+```
+
+`app.py` sets its settings directly in code (model `yolov8n.pt`, confidence 0.25, 16 MB limit, upload folder `app/static/uploads`). The `create_app()` factory in `app/__init__.py` reads `YOLO_MODEL`, `YOLO_CONF`, `UPLOAD_FOLDER` and `MAX_CONTENT_LENGTH` from the environment or a `.env` file, but it is only used by the test suite at the moment. Running `python app.py` (directly or in Docker) ignores those variables.
+
+## API reference
+
+| Method | Path | Input | Success response (200) |
+|---|---|---|---|
+| `GET` | `/` | none | HTML upload page |
+| `POST` | `/api/detect` | `multipart/form-data` with an image in field `file` | `{"success": true, "detections": [Detection, ...]}` |
+| `POST` | `/detect` | `multipart/form-data` with an image in field `file` | `{"success": true, "result_image": "/static/uploads/<name>", "detections": [Detection, ...]}` |
+
+`Detection` is:
+
+```json
+{ "class": "person", "confidence": 0.9255, "bbox": [412.0, 318.0, 598.0, 655.0] }
+```
+
+Errors:
+
+| Status | Body | When |
+|---|---|---|
+| `400` | `{"error": "No file part"}` | no `file` field in the form |
+| `400` | `{"error": "No selected file"}` | `file` present but with an empty filename |
+| `400` | `{"error": "File type not allowed"}` | extension not in `png`, `jpg`, `jpeg`, `gif` |
+| `413` | Flask's HTML error page | request body over 16 MB |
+
+Example:
 
 ```bash
-git clone https://github.com/yourusername/yolo_api.git
+curl -X POST -F "file=@path/to/image.jpg" http://localhost:5000/api/detect
+```
+
+Both endpoints keep the uploaded (annotated) image on disk; nothing cleans the upload folder up.
+
+## Tech stack
+
+- Python 3.10, Flask 3.0
+- Ultralytics 8.0.196 (YOLOv8), PyTorch, OpenCV (installed with Ultralytics), NumPy
+- Bootstrap 5 and vanilla JavaScript for the web page
+- pytest, pytest-mock, pytest-cov
+- Docker (`pytorch/pytorch:2.1.0-cuda12.1-cudnn8-runtime` base image) and Docker Compose
+
+## Getting started
+
+### Local
+
+Requires Python 3.10 (the pinned NumPy 1.24.3 does not install on 3.12+).
+
+`requirements.txt` does not pin PyTorch. Install a 2.x version below 2.6 before the rest: from 2.6, `torch.load` defaults to `weights_only=True`, and the pinned Ultralytics 8.0.196 calls it without `weights_only=False`, so loading `yolov8n.pt` fails.
+
+```bash
+git clone https://github.com/gabrielumatch/yolo_api.git
 cd yolo_api
-```
 
-2. Create and activate a virtual environment:
+python -m venv .venv
+source .venv/bin/activate        # Windows: .venv\Scripts\activate
 
-```bash
-python -m venv venv310
-.\venv310\Scripts\activate  # On Windows
-source venv310/bin/activate  # On Linux/Mac
-```
+# Install PyTorch 2.1 first (the version in the Docker image).
+# CPU / default build:
+pip install torch==2.1.2 torchvision==0.16.2
+# or, for an NVIDIA GPU:
+# pip install torch==2.1.2 torchvision==0.16.2 --index-url https://download.pytorch.org/whl/cu118
 
-3. Install PyTorch with CUDA support:
-
-```bash
-pip3 install torch torchvision torchaudio --index-url https://download.pytorch.org/whl/cu118
-```
-
-4. Install other dependencies:
-
-```bash
 pip install -r requirements.txt
-```
-
-### Docker Installation
-
-1. Ensure you have Docker and Docker Compose installed on your system.
-
-2. Clone the repository:
-
-```bash
-git clone https://github.com/yourusername/yolo_api.git
-cd yolo_api
-```
-
-3. Build and run the container:
-
-```bash
-docker-compose up --build
-```
-
-The API will be available at http://localhost:5000
-
-## Testing
-
-The project includes a comprehensive test suite using pytest. To run the tests:
-
-1. Install test dependencies:
-
-```bash
-pip install -r requirements.txt
-```
-
-2. Run all tests:
-
-```bash
-pytest
-```
-
-3. Run specific test categories:
-
-```bash
-# Run only unit tests
-pytest -m unit
-
-# Run only integration tests
-pytest -m integration
-
-# Run tests without slow tests
-pytest -m "not slow"
-```
-
-4. Generate coverage report:
-
-```bash
-pytest --cov=app --cov-report=html
-```
-
-The coverage report will be generated in the `htmlcov` directory.
-
-### Test Categories
-
-- **Unit Tests**: Test individual components in isolation
-- **Integration Tests**: Test the API endpoints and YOLO integration
-- **Slow Tests**: Tests that require actual model inference (can be skipped with `-m "not slow"`)
-
-## Configuration
-
-The application supports different environments (development, production, testing) through environment variables and configuration files.
-
-1. Copy the example environment file:
-
-```bash
-cp .env.example .env
-```
-
-2. Edit the `.env` file with your settings:
-
-```env
-# Flask Settings
-SECRET_KEY=your-secret-key
-FLASK_ENV=development  # Options: development, production, testing
-
-# Server Settings
-HOST=0.0.0.0
-PORT=5000
-
-# YOLO Settings
-YOLO_MODEL=yolov8n.pt
-YOLO_CONF=0.25
-
-# Upload Settings
-UPLOAD_FOLDER=app/static/uploads
-MAX_CONTENT_LENGTH=16777216  # 16MB in bytes
-```
-
-### Environment-Specific Settings
-
-- **Development**: Debug mode enabled, local upload folder
-- **Production**: Debug mode disabled, secure upload folder, optimized settings
-- **Testing**: Debug mode enabled, temporary upload folder
-
-## Usage
-
-### Running the Application
-
-#### Local Development
-
-1. Development mode:
-
-```bash
-set FLASK_ENV=development  # On Windows
-export FLASK_ENV=development  # On Linux/Mac
 python app.py
 ```
 
-2. Production mode:
+Open http://localhost:5000. On first start Ultralytics downloads the `yolov8n.pt` weights (about 6 MB); `*.pt` files are gitignored. `app.py` starts Flask's development server with `debug=True` on `0.0.0.0:5000`.
+
+### Docker
 
 ```bash
-set FLASK_ENV=production  # On Windows
-export FLASK_ENV=production  # On Linux/Mac
-python app.py
+docker compose up --build
 ```
 
-3. Testing mode:
+`docker-compose.yml` maps port 5000, mounts `./app/static/uploads` and reserves one NVIDIA GPU, so it needs the NVIDIA Container Toolkit. On a machine without a GPU, build and run the image directly; the detector falls back to the CPU:
 
 ```bash
-set FLASK_ENV=testing  # On Windows
-export FLASK_ENV=testing  # On Linux/Mac
-python app.py
+docker build -t yolo_api .
+docker run -p 5000:5000 yolo_api
 ```
 
-#### Docker Deployment
+The container runs `python app.py`, so it also uses the Flask development server. The `YOLO_MODEL`, `YOLO_CONF` and `MAX_CONTENT_LENGTH` variables in the Compose file are not read by `app.py` (see "How it works").
 
-1. Start the container:
+### Tests
 
 ```bash
-docker-compose up
+pytest                    # all tests, with a coverage report (term + htmlcov/)
+pytest -m unit            # detector tests
+pytest -m integration     # API tests
+pytest -m "not slow"      # skip the test that runs real inference
 ```
 
-2. Stop the container:
+The API tests mock `YOLODetector.detect`, so they check request validation and response shape rather than detection quality. The app fixture still loads the YOLOv8n weights, so the first run needs network access to download them.
 
-```bash
-docker-compose down
-```
+## Changing the model or threshold
 
-3. View logs:
+`YOLODetector` takes any Ultralytics weights name (`yolov8n.pt`, `yolov8s.pt`, `yolov8m.pt`, `yolov8l.pt`, `yolov8x.pt`; larger is slower and more accurate) and `detect()` takes a `conf` threshold from 0 to 1. With `app.py`, change them in code:
 
-```bash
-docker-compose logs -f
-```
-
-### Web Interface
-
-1. Open your browser and navigate to `http://localhost:5000`
-2. Upload an image using the web interface
-3. View detection results with bounding boxes and confidence scores
-
-### API Usage
-
-Send a POST request to `http://localhost:5000/api/detect` with an image file:
-
-```bash
-curl -X POST -F "file=@path/to/your/image.jpg" http://localhost:5000/api/detect
-```
-
-The API will return a JSON response containing:
-
-- Object class
-- Confidence score
-- Bounding box coordinates
-
-## Model Information
-
-This API uses YOLOv8n (nano) model, which is:
-
-- Efficient for cheaper instances
-- Fast inference times
-- Good balance of speed and accuracy
-- Supports 80 different classes of objects
-
-## Customization
-
-### Different YOLO Models
-
-You can use different YOLO models by changing the `YOLO_MODEL` in your `.env` file:
-
-- `yolov8n.pt`: Nano (fastest, smallest)
-- `yolov8s.pt`: Small
-- `yolov8m.pt`: Medium
-- `yolov8l.pt`: Large
-- `yolov8x.pt`: XLarge (slowest, most accurate)
-
-### Confidence Threshold
-
-Adjust the confidence threshold in your `.env` file:
-
-```env
-YOLO_CONF=0.25  # Default value, range: 0.0 to 1.0
+```python
+detector = YOLODetector("yolov8s.pt")        # app.py
+results = detector.detect(filepath, conf=0.4)
 ```
 
 ## Troubleshooting
 
-1. **CUDA Errors**:
+- **CUDA not used:** check `python -c "import torch; print(torch.cuda.is_available())"`. If it prints `False`, install a CUDA build of PyTorch that matches your driver.
+- **Out of memory:** use a smaller model or smaller images.
+- **Upload rejected:** files must be under 16 MB with an allowed extension.
+- **`_pickle.UnpicklingError` / `weights_only` error when loading the model:** PyTorch is 2.6 or newer; install `torch==2.1.2` as shown above.
+- **Port 5000 already in use on macOS:** AirPlay Receiver listens on 5000. Turn it off in System Settings or change the port in `app.run(...)`.
+- **`docker compose up` fails with a GPU/driver error:** install the NVIDIA Container Toolkit, or use the plain `docker run` command above.
 
-   - Ensure PyTorch is installed with CUDA support
-   - Check GPU drivers are up to date
-   - Verify CUDA toolkit is installed
+## Known limitations
 
-2. **Memory Issues**:
-
-   - Reduce image size
-   - Use a smaller YOLO model
-   - Close other memory-intensive applications
-
-3. **Upload Errors**:
-
-   - Check file size (max 16MB)
-   - Verify file type (png, jpg, jpeg, gif)
-   - Ensure upload folder has write permissions
-
-4. **Docker Issues**:
-
-   - Ensure NVIDIA Container Toolkit is installed for GPU support
-   - Check Docker service is running
-   - Verify port 5000 is not in use
-   - Check container logs for detailed error messages
-
-5. **Test Issues**:
-   - Ensure all dependencies are installed
-   - Check pytest configuration
-   - Verify test environment variables
-   - Check coverage report for uncovered code
-
-## Cloud Deployment
-
-### AWS EC2 with GPU
-
-1. Launch an EC2 instance with GPU support (e.g., g4dn.xlarge)
-2. Install Docker and NVIDIA Container Toolkit
-3. Clone the repository
-4. Run with docker-compose:
-
-```bash
-docker-compose up -d
-```
-
-### Google Cloud Platform
-
-1. Create a Compute Engine instance with GPU
-2. Install Docker and NVIDIA Container Toolkit
-3. Clone the repository
-4. Run with docker-compose:
-
-```bash
-docker-compose up -d
-```
-
-### Azure
-
-1. Create a VM with GPU support
-2. Install Docker and NVIDIA Container Toolkit
-3. Clone the repository
-4. Run with docker-compose:
-
-```bash
-docker-compose up -d
-```
-
-## License
-
-This project is licensed under the MIT License - see the LICENSE file for details.
+- `app.py` duplicates the routes in `create_app()` and ignores the environment-based config; the two should be merged.
+- Debug mode is always on and there is no production WSGI server configured (`gunicorn` is in the requirements but not used).
+- Uploaded images accumulate in `app/static/uploads`.
