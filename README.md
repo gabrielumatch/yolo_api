@@ -17,13 +17,7 @@ Pretrained detectors are easy to run in a notebook and less easy to call from ot
 
 ## Examples
 
-Results from the web interface:
-
-**A single person**
-
-![Person detected in a street photo](assets/1.png)
-
-**Several objects (person and skateboard)**
+A result from the web interface, with two objects detected (skateboard and person):
 
 ![Person and skateboard detected](assets/2.png)
 

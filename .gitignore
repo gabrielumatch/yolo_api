@@ -45,4 +45,12 @@ app/static/uploads/
 
 # OS
 .DS_Store
-Thumbs.db 
+Thumbs.db
+
+# Local artefacts that should never be committed
+venv*/
+.venv/
+.coverage
+htmlcov/
+.pytest_cache/
+uploads/
